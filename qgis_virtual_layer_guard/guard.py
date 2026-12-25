@@ -19,6 +19,9 @@ from qgis.core import (
     QgsProviderRegistry,
     QgsRasterLayer,
     QgsReadWriteContext,
+    QgsRelation,
+    QgsRelationContext,
+    QgsSnappingConfig,
     QgsVectorLayer,
     QgsVirtualLayerDefinition,
 )
@@ -100,10 +103,10 @@ def strip_dangling_dependencies(elements, existing_ids):
 
 # --------------------------------------------------------------- path rebasing
 
-def rebase_element(element, old_project_file, new_project_file):
-    """Rewrite the (possibly relative) datasource for a new project location."""
+def rebase_element(element, old_project_file, project):
+    """Rewrite the (possibly relative) datasource for the current project location."""
     if not old_project_file or os.path.normcase(os.path.dirname(old_project_file)) == os.path.normcase(
-        os.path.dirname(new_project_file or "")
+        os.path.dirname(project.fileName())
     ):
         return
     source = element.firstChildElement("datasource")
@@ -114,7 +117,8 @@ def rebase_element(element, old_project_file, new_project_file):
     old_ctx = QgsReadWriteContext()
     old_ctx.setPathResolver(QgsPathResolver(old_project_file))
     new_ctx = QgsReadWriteContext()
-    new_ctx.setPathResolver(QgsPathResolver(new_project_file))
+    # Leaves the path absolute when the project stores absolute paths.
+    new_ctx.setPathResolver(project.pathResolver())
     absolute = registry.relativeToAbsoluteUri(provider, source.text(), old_ctx)
     relative = registry.absoluteToRelativeUri(provider, absolute, new_ctx)
     text = source.firstChild()
@@ -275,7 +279,7 @@ def restore_layers(project, snapshots, keep_invalid=False):
         element = string_to_element(snap.xml)
         if element is None:
             continue
-        rebase_element(element, snap.project_file, project.fileName())
+        rebase_element(element, snap.project_file, project)
         pending.append((layer_id, snap.name, element))
 
     restored, loaded = [], []
@@ -306,7 +310,8 @@ def restore_layers(project, snapshots, keep_invalid=False):
             project.addMapLayer(layer, False)
             loaded.append(layer)
 
-    for layer in loaded:
+    # Other layers may join the restored ones.
+    for layer in project.mapLayers().values() if loaded else ():
         if hasattr(layer, "resolveReferences"):
             layer.resolveReferences(project)
     root = project.layerTreeRoot()
@@ -317,3 +322,37 @@ def restore_layers(project, snapshots, keep_invalid=False):
             root.insertChildNode(0, QgsLayerTreeLayer(layer))
         layer.triggerRepaint()
     return restored, [p[1] for p in pending]
+
+
+def reread_layer_users(project, doc):
+    """Read the parts of the project file again that refer to layers by ID.
+
+    QGIS has read them without the skipped layers, so relations, map themes,
+    the layer order, snapping settings and print layouts have lost them. The
+    next save would drop these references from the file for good.
+    """
+    root = doc.documentElement()
+    ctx = QgsReadWriteContext()
+    ctx.setPathResolver(project.pathResolver())
+    ctx.setProjectTranslator(project)
+
+    manager = project.relationManager()
+    known = manager.relations()
+    for element in _children(root.firstChildElement("relations"), "relation"):
+        relation = QgsRelation.createFromXml(element, ctx, QgsRelationContext(project))
+        if relation.isValid() and relation.id() not in known:
+            manager.addRelation(relation)
+
+    project.mapThemeCollection().readXml(doc)
+
+    order = root.firstChildElement("layer-tree-group").firstChildElement("custom-order")
+    layers = [project.mapLayer(item.text()) for item in _children(order, "item")]
+    project.layerTreeRoot().setCustomLayerOrder([layer for layer in layers if layer is not None])
+
+    snapping = QgsSnappingConfig(project)
+    snapping.readProject(doc)
+    project.setSnappingConfig(snapping)
+
+    layouts = root.firstChildElement("Layouts")
+    if not layouts.isNull():
+        project.layoutManager().readXml(root, doc)

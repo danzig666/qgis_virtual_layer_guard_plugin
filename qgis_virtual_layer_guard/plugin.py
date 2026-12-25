@@ -23,6 +23,7 @@ import traceback
 from qgis.PyQt.QtCore import QObject, QTimer
 from qgis.PyQt.QtGui import QIcon
 from qgis.PyQt.QtWidgets import QAction, QDialog, QDialogButtonBox, QPushButton, QTextBrowser, QVBoxLayout
+from qgis.PyQt.QtXml import QDomDocument
 from qgis.core import Qgis, QgsMessageLog, QgsProject
 
 from . import guard
@@ -159,7 +160,8 @@ class VirtualLayerGuard(QObject):
         self.snapshots = {**cached, **dropped}
         self._store_cache(elements, project_file)
         if dropped:
-            QTimer.singleShot(0, lambda: self._safe(self._restore_dropped, dropped))
+            doc = QDomDocument(doc)  # QGIS frees its own before the timer fires
+            QTimer.singleShot(0, lambda: self._safe(self._restore_dropped, dropped, doc))
         orphans = [n.name() for n in p.layerTreeRoot().findLayers() if n.layer() is None and n.layerId() not in dropped]
         if orphans:
             text = tr("orphans_on_load", count=len(orphans), names=_names(orphans))
@@ -169,8 +171,12 @@ class VirtualLayerGuard(QObject):
             else:
                 self._bar(text, button=tr("btn_details"), callback=self.show_report)
 
-    def _restore_dropped(self, dropped):
+    def _restore_dropped(self, dropped, doc):
+        if any(self.snapshots.get(layer_id) is not snap for layer_id, snap in dropped.items()):
+            return  # another project was opened in the meantime
         restored, failed = guard.restore_layers(self.project, dropped)
+        if restored:
+            self._safe(guard.reread_layer_users, self.project, doc)
         for layer_id in dropped:
             if self.project.mapLayer(layer_id) is not None:
                 self.snapshots.pop(layer_id, None)
